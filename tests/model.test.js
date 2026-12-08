@@ -53,6 +53,71 @@ check("parse amd gpu", M.parseGpu("45, 1000, 2000\n", "amdgpu"), {
 })
 check("parse gpu empty", M.parseGpu("", "nvidia").ok, false)
 
+// ---- intel gpu (DRM fdinfo)
+// One sample as the Intel sampler prints it: /proc/uptime seconds, then
+// `grep -H` lines from the fdinfo of every open /dev/dri file.
+const PDEV = "0000:00:02.0"
+function drm(seconds, files) {
+  const lines = [String(seconds)]
+  for (const [file, fields] of Object.entries(files))
+    for (const [key, value] of Object.entries(fields)) lines.push(file + ":" + key + ":\t" + value)
+  return lines.join("\n") + "\n"
+}
+function i915(client, engines, extra) {
+  const f = { "drm-driver": "i915", "drm-pdev": PDEV, "drm-client-id": String(client) }
+  for (const [name, ns] of Object.entries(engines)) f["drm-engine-" + name] = ns + " ns"
+  return Object.assign(f, extra || {})
+}
+function busy(a, b) {
+  const v = M.drmBusy(M.parseDrmSample(a, PDEV), M.parseDrmSample(b, PDEV))
+  return v < 0 ? v : Math.round(v * 10) / 10
+}
+
+check("intel render busy over wall time",
+  busy(drm(100, { "/proc/1/fdinfo/5": i915(27, { render: 0 }) }),
+       drm(101, { "/proc/1/fdinfo/5": i915(27, { render: 5e8 }) })), 50)
+check("intel engine capacity divides",
+  busy(drm(100, { "/proc/1/fdinfo/5": i915(27, { video: 0 }, { "drm-engine-capacity-video": "2" }) }),
+       drm(101, { "/proc/1/fdinfo/5": i915(27, { video: 1e9 }, { "drm-engine-capacity-video": "2" }) })), 50)
+check("intel busiest engine wins",
+  busy(drm(100, { "/proc/1/fdinfo/5": i915(27, { render: 0, video: 0 }) }),
+       drm(101, { "/proc/1/fdinfo/5": i915(27, { render: 2e8, video: 6e8 }) })), 60)
+check("intel clients add up",
+  busy(drm(100, { "/proc/1/fdinfo/5": i915(27, { render: 0 }), "/proc/2/fdinfo/3": i915(28, { render: 0 }) }),
+       drm(101, { "/proc/1/fdinfo/5": i915(27, { render: 3e8 }), "/proc/2/fdinfo/3": i915(28, { render: 2e8 }) })), 50)
+check("intel duplicate fds count once",
+  busy(drm(100, { "/proc/1/fdinfo/5": i915(27, { render: 0 }), "/proc/1/fdinfo/6": i915(27, { render: 0 }) }),
+       drm(101, { "/proc/1/fdinfo/5": i915(27, { render: 3e8 }), "/proc/1/fdinfo/6": i915(27, { render: 3e8 }) })), 30)
+check("intel other devices ignored",
+  busy(drm(100, { "/proc/1/fdinfo/5": i915(27, { render: 0 }),
+                  "/proc/2/fdinfo/3": i915(28, { render: 0 }, { "drm-pdev": "0000:03:00.0" }),
+                  "/proc/3/fdinfo/4": i915(29, { gfx: 0 }, { "drm-driver": "amdgpu" }) }),
+       drm(101, { "/proc/1/fdinfo/5": i915(27, { render: 1e8 }),
+                  "/proc/2/fdinfo/3": i915(28, { render: 9e8 }, { "drm-pdev": "0000:03:00.0" }),
+                  "/proc/3/fdinfo/4": i915(29, { gfx: 9e8 }, { "drm-driver": "amdgpu" }) })), 10)
+check("intel xe cycles over total cycles",
+  busy(drm(100, { "/proc/1/fdinfo/5": { "drm-driver": "xe", "drm-pdev": PDEV, "drm-client-id": "4",
+                                        "drm-cycles-rcs": "1000", "drm-total-cycles-rcs": "5000", "drm-engine-capacity-rcs": "1" } }),
+       drm(101, { "/proc/1/fdinfo/5": { "drm-driver": "xe", "drm-pdev": PDEV, "drm-client-id": "4",
+                                        "drm-cycles-rcs": "1250", "drm-total-cycles-rcs": "6000", "drm-engine-capacity-rcs": "1" } })), 25)
+check("intel first sample unknown",
+  M.drmBusy(null, M.parseDrmSample(drm(100, { "/proc/1/fdinfo/5": i915(27, { render: 0 }) }), PDEV)), -1)
+check("intel new client ignored",
+  busy(drm(100, { "/proc/1/fdinfo/5": i915(27, { render: 0 }) }),
+       drm(101, { "/proc/1/fdinfo/5": i915(27, { render: 1e8 }), "/proc/9/fdinfo/3": i915(30, { render: 5e9 }) })), 10)
+check("intel counter reset ignored",
+  busy(drm(100, { "/proc/1/fdinfo/5": i915(27, { render: 9e8 }) }),
+       drm(101, { "/proc/1/fdinfo/5": i915(27, { render: 1e8 }) })), 0)
+check("intel busy clamps to 100",
+  busy(drm(100, { "/proc/1/fdinfo/5": i915(27, { render: 0 }) }),
+       drm(101, { "/proc/1/fdinfo/5": i915(27, { render: 2e9 }) })), 100)
+
+const intelFirst = M.parseGpu(drm(100, { "/proc/1/fdinfo/5": i915(27, { render: 0 }) }), "intel", null, PDEV)
+check("parse intel gpu first sample", [intelFirst.ok, intelFirst.sample.time], [false, 100])
+const intelNext = M.parseGpu(drm(101, { "/proc/1/fdinfo/5": i915(27, { render: 5e8 }) }), "intel", intelFirst.sample, PDEV)
+check("parse intel gpu", [intelNext.ok, Math.round(intelNext.gpu), intelNext.vramUsed, intelNext.vramTotal, intelNext.temp, intelNext.sample.time],
+  [true, 50, 0, 0, NaN, 101])
+
 check("same entry ignores key order", M.sameEntry({ id: "a", style: "bars" }, { style: "bars", id: "a" }), true)
 check("same entry sees a change", M.sameEntry({ id: "a", style: "bars" }, { id: "a", style: "text" }), false)
 check("same entry sees a missing key", M.sameEntry({ id: "a" }, { id: "a", metric: "cpu" }), false)

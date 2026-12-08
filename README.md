@@ -32,7 +32,7 @@ Pick your preferred style on the fly with **Right click** or inside the panel. W
 
 - **Multi-Metric Everywhere**: Follow any combination or all metrics (`CPU`, `RAM`, `GPU`, `Temp`) simultaneously across all three visual styles.
 - **Unified Reordering & Selection**: Toggle components active/inactive with a click, and rearrange their order using `‹` / `›` buttons. Changes reflect instantly on the bar and save automatically.
-- **Full GPU Support**: Automatic vendor detection (NVIDIA via `nvidia-smi`, AMD via `sysfs DRM`), monitoring load %, VRAM usage, and temperatures with a custom Lucide GPU vector icon.
+- **Full GPU Support**: Automatic vendor detection (NVIDIA via `nvidia-smi`, AMD via `sysfs DRM`, Intel via DRM `fdinfo`), monitoring load %, VRAM usage, and temperatures with a custom Lucide GPU vector icon. Intel integrated GPUs report load only: they share system memory and have no separate temperature sensor.
 - **Horizontal Flow Everywhere**: On vertical bars, pulse sparklines flow left-to-right rather than vertically, maintaining visual clarity.
 - **Deep System Panel**:
   - Live CPU hero status with workload mood and thread count.
