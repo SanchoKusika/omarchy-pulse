@@ -41,6 +41,8 @@ Item {
   readonly property bool hasTemp: !isNaN(temp)
   property bool hasGpu: false
   property string gpuType: "none"
+  property string gpuPdev: ""      // Intel only: the GPU's PCI address
+  property var gpuSample: null     // Intel only: the last fdinfo sample
 
   // 0..1 series, newest last.
   property var cpuHistory: []
@@ -170,11 +172,20 @@ Item {
   Process {
     id: gpuDetectProc
     running: true
-    command: ["sh", "-c", "if command -v nvidia-smi >/dev/null 2>&1; then echo nvidia; elif ls /sys/class/drm/card*/device/gpu_busy_percent >/dev/null 2>&1; then echo amdgpu; else echo none; fi"]
+    // Intel (i915 or xe) keeps no busy file, so it is named with its PCI
+    // address, which picks its clients out of /proc/*/fdinfo.
+    command: ["sh", "-c",
+      "if command -v nvidia-smi >/dev/null 2>&1; then echo nvidia; " +
+      "elif ls /sys/class/drm/card*/device/gpu_busy_percent >/dev/null 2>&1; then echo amdgpu; " +
+      "else for d in /sys/class/drm/card[0-9]*/device; do " +
+      "[ \"$(cat \"$d/vendor\" 2>/dev/null)\" = 0x8086 ] || continue; " +
+      "case \"$(basename \"$(readlink -f \"$d/driver\")\")\" in i915|xe) echo \"intel $(basename \"$(readlink -f \"$d\")\")\"; exit 0;; esac; " +
+      "done; echo none; fi"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var t = String(text || "").trim()
+        var parts = String(text || "").trim().split(/\s+/)
+        var t = parts[0]
         if (t === "nvidia") {
           root.gpuType = "nvidia"
           root.hasGpu = true
@@ -184,6 +195,16 @@ Item {
           root.gpuType = "amdgpu"
           root.hasGpu = true
           gpuProc.command = ["sh", "-c", "cat /sys/class/drm/card*/device/gpu_busy_percent 2>/dev/null"]
+          if (!gpuProc.running) gpuProc.running = true
+        } else if (t === "intel") {
+          root.gpuType = "intel"
+          root.gpuPdev = parts[1] || ""
+          root.hasGpu = true
+          // Only descriptors pointing into /dev/dri are read: about 20 ms.
+          gpuProc.command = ["sh", "-c",
+            "cut -d' ' -f1 /proc/uptime; " +
+            "find /proc/[0-9]*/fd -maxdepth 1 -lname '/dev/dri/*' 2>/dev/null | sed 's#/fd/#/fdinfo/#' | " +
+            "xargs -r grep -H -E '^drm-(driver|pdev|client-id|engine-|cycles-|total-cycles-)' 2>/dev/null; true"]
           if (!gpuProc.running) gpuProc.running = true
         } else {
           root.gpuType = "none"
@@ -199,7 +220,8 @@ Item {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var g = Model.parseGpu(text, root.gpuType)
+        var g = Model.parseGpu(text, root.gpuType, root.gpuSample, root.gpuPdev)
+        if (root.gpuType === "intel") root.gpuSample = g.sample
         if (g.ok) {
           root.gpu = g.gpu
           root.vramUsed = g.vramUsed

@@ -359,7 +359,82 @@ function fraction(used, total) {
   return total > 0 ? clamp(used / total, 0, 1) : 0
 }
 
-function parseGpu(text, type) {
+// Intel GPUs keep no busy-percent file, so their load comes from the DRM
+// fdinfo of every process with the GPU open. The Intel sampler prints the
+// /proc/uptime seconds, then `grep -H` lines: "<file>:<key>:\t<value>".
+// i915 counts busy nanoseconds per engine class (drm-engine-<class>); xe counts
+// busy cycles against a GPU timestamp (drm-cycles-<class> over
+// drm-total-cycles-<class>). A class with several engines reports them in
+// drm-engine-capacity-<class>.
+function drmEngine(engines, name) {
+  return engines[name] || (engines[name] = { busy: NaN, total: NaN, capacity: 1 })
+}
+
+function parseDrmSample(text, pdev) {
+  var lines = String(text || "").split("\n")
+  var time = parseFloat(lines[0])
+  var files = {}
+  for (var i = 1; i < lines.length; i++) {
+    var m = /^([^:]+):(drm-[a-z0-9-]+):\s*(\S+)/.exec(lines[i])
+    if (!m) continue
+    var fields = files[m[1]] || (files[m[1]] = {})
+    fields[m[2]] = m[3]
+  }
+
+  var clients = {}
+  for (var file in files) {
+    var f = files[file]
+    if (f["drm-driver"] !== "i915" && f["drm-driver"] !== "xe") continue
+    if (pdev && f["drm-pdev"] && f["drm-pdev"] !== pdev) continue
+    var id = f["drm-client-id"]
+    // One client can be open under several descriptors; count it once.
+    if (id === undefined || clients[id]) continue
+    var engines = {}
+    for (var key in f) {
+      if (key.indexOf("drm-engine-capacity-") === 0) drmEngine(engines, key.slice(20)).capacity = Math.max(1, finite(f[key], 1))
+      else if (key.indexOf("drm-engine-") === 0) drmEngine(engines, key.slice(11)).busy = finite(f[key], NaN)
+      else if (key.indexOf("drm-cycles-") === 0) drmEngine(engines, key.slice(11)).busy = finite(f[key], NaN)
+      else if (key.indexOf("drm-total-cycles-") === 0) drmEngine(engines, key.slice(17)).total = finite(f[key], NaN)
+    }
+    clients[id] = engines
+  }
+  return { ok: isFinite(time), time: time, clients: clients }
+}
+
+// Load of the busiest engine class between two samples, 0..100, or -1 until
+// two samples exist. Only clients seen in both count: a newcomer's counters
+// hold everything since it opened the GPU, not since the last sample.
+function drmBusy(prev, cur) {
+  if (!prev || !cur || !prev.ok || !cur.ok || !(cur.time > prev.time)) return -1
+  var wall = (cur.time - prev.time) * 1e9
+  var load = {}
+  for (var id in cur.clients) {
+    var before = prev.clients[id]
+    if (!before) continue
+    for (var name in cur.clients[id]) {
+      var a = before[name]
+      var b = cur.clients[id][name]
+      if (!a) continue
+      var busy = b.busy - a.busy
+      var span = isFinite(b.total) && isFinite(a.total) ? b.total - a.total : wall
+      if (!(busy >= 0) || !(span > 0)) continue
+      load[name] = (load[name] || 0) + busy / span / b.capacity
+    }
+  }
+  var top = 0
+  for (var engine in load) top = Math.max(top, load[engine])
+  return clamp(top * 100, 0, 100)
+}
+
+// prev and pdev are only read for "intel": the previous sample to measure
+// against, and the GPU's PCI address. Its result carries the new sample.
+function parseGpu(text, type, prev, pdev) {
+  if (type === "intel") {
+    var sample = parseDrmSample(text, pdev)
+    var load = drmBusy(prev, sample)
+    return { ok: load >= 0, gpu: load, vramUsed: 0, vramTotal: 0, temp: NaN, sample: sample }
+  }
+
   var lines = String(text || "").trim().split("\n")
   if (lines.length === 0 || !lines[0]) return { ok: false, gpu: -1, vramUsed: 0, vramTotal: 0, temp: NaN }
 
@@ -404,6 +479,6 @@ if (typeof module !== "undefined") {
     parseUptime: parseUptime, parseTemp: parseTemp, pickSensor: pickSensor, parseDf: parseDf,
     cleanName: cleanName, parseTop: parseTop, pushHistory: pushHistory, formatBytes: formatBytes,
     formatRate: formatRate, formatPair: formatPair, ROW_ICONS: ROW_ICONS, uptimeParts: uptimeParts, mood: mood, fraction: fraction,
-    parseGpu: parseGpu
+    parseGpu: parseGpu, parseDrmSample: parseDrmSample, drmBusy: drmBusy
   }
 }
